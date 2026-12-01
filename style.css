@@ -3693,6 +3693,47 @@ body {
     opacity: 0.8;
 }
 
+/* Coming Soon Tile on Home */
+.category-section.coming-soon-tile {
+    border: 2px solid #d97706 !important;
+    background: linear-gradient(135deg, #fffbeb 0%, #ffffff 100%) !important;
+    transition: transform 0.3s, box-shadow 0.3s;
+}
+
+.category-section.coming-soon-tile:hover {
+    transform: translateY(-5px);
+    box-shadow: 0 10px 20px rgba(217, 119, 6, 0.18);
+}
+
+.category-section.coming-soon-tile .category-header {
+    background: linear-gradient(135deg, #d97706 0%, #b45309 100%) !important;
+    color: white !important;
+    border-bottom: none !important;
+    font-weight: 800;
+}
+
+.category-section.coming-soon-tile .category-header::after {
+    content: " PRE-ORDER";
+    font-size: 0.7rem;
+    background: #fef3c7;
+    color: #92400e;
+    padding: 2px 8px;
+    border-radius: 4px;
+    margin-left: 10px;
+    vertical-align: middle;
+    letter-spacing: 0;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.category-section.coming-soon-tile.focused > .category-products {
+    display: grid !important;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)) !important;
+    gap: 20px !important;
+    padding: 20px !important;
+    max-height: none !important;
+    opacity: 1 !important;
+}
+
 @media (max-width: 900px) {
     .custom-view-content {
         grid-template-columns: 1fr;
