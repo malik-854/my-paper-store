@@ -16,7 +16,7 @@ OneSignalDeferred.push(async function (OneSignal) {
 
 
 // Configuration
-const APP_VERSION = "2026.10.02.01"; // remove ads banner
+const APP_VERSION = "2026.11.01.01"; // coming soon
 const SPREADSHEET_ID = "1-KuOU3Kj4Yo6afuGN5qENwAlGvGUORQSz8qfcNCqv18"
 const API_KEY = "AIzaSyA05kFZ9ejXco6wpLFfV8WUVaUBbjnhhVI"
 const SHEET_NAME = "Sheet1"
@@ -43,7 +43,8 @@ const COL = {
     MIN_STOCK: 24,           // Column Y
     ERP_CODE: 27,            // Column AB
     ERP_DESC: 28,            // Column AC
-    PACKING_TYPE: 29         // Column AD
+    PACKING_TYPE: 29,        // Column AD
+    COMING_SOON: 31          // Column AF
 }
 
 
@@ -265,6 +266,7 @@ function revalidateCart() {
         item.erpDesc = fresh.erpDesc || '';
         item.packingType = fresh.packingType || 'Weight';
         item.sheets = fresh.sheets || ''; // Added for ValueRs
+        item.isComingSoon = !!fresh.isComingSoon;
 
         if (item.qty > freshMaxQty) {
             item.qty = freshMaxQty;
@@ -485,7 +487,7 @@ async function fetchProducts(options = {}) {
         if (!isQuiet) document.getElementById('loading-indicator').style.display = 'block';
 
         // Try to fetch from Google Sheets (A1:AD to include version cell X2, ERP columns and Packing Type)
-        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AD?key=${API_KEY}`;
+        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AF?key=${API_KEY}`;
         console.log('Fetching from URL:', url);
 
         const response = await fetch(url);
@@ -508,7 +510,11 @@ async function fetchProducts(options = {}) {
         if (checkAppVersion(liveVersion)) return; // Stop execution, page will reload
 
         const rows = data.values.slice(1); // Skip header row
-        const groupedProducts = group(rows.filter(r => r[COL.AVAILABILITY]?.toUpperCase() === "YES"));
+        const groupedProducts = group(rows.filter(r => {
+            const avail = (r[COL.AVAILABILITY] || '').trim().toUpperCase();
+            const comingSoon = (r[COL.COMING_SOON] || '').trim().toUpperCase();
+            return avail === "YES" || (avail === "NO" && comingSoon === "YES");
+        }));
 
         if (Object.keys(groupedProducts).length === 0) {
             throw new Error('No available products found');
@@ -654,9 +660,12 @@ function group(rows) {
     }
     const g = {}
     const clearanceItems = []; // Virtual category accumulator
+    const comingSoonItems = []; // Virtual Coming Soon accumulator
 
     rows.forEach(r => {
         const cat = r[COL.CATEGORY] || 'Uncategorized'
+        const avail = (r[COL.AVAILABILITY] || '').trim().toUpperCase();
+        const isComingSoon = avail !== 'YES' && (r[COL.COMING_SOON] || '').trim().toUpperCase() === 'YES';
 
         // Build the base item object
         const itemObj = {
@@ -685,15 +694,21 @@ function group(rows) {
             evenOnly: (r[COL.EVEN_ONLY] || '').trim().toUpperCase() === 'YES',
             multiple15: (r[COL.MULTIPLE_1_5] || '').trim().toUpperCase() === 'YES',
             stock: parseInt(r[COL.STOCK] || 0),
-            minStock: parseInt(r[COL.MIN_STOCK] || 0)
+            minStock: parseInt(r[COL.MIN_STOCK] || 0),
+            isComingSoon: isComingSoon
         };
 
-        // Calculate dynamic Max Qty based on stock vs reserved limit
-        const stockLimit = Math.max(0, itemObj.stock - itemObj.minStock);
+        // Calculate dynamic Max Qty based on stock vs reserved limit (bypass for Coming Soon)
         const originalMax = parseInt(r[COL.MAX] || 9999);
+        const stockLimit = isComingSoon ? originalMax : Math.max(0, itemObj.stock - itemObj.minStock);
         itemObj.stockLimit = stockLimit;
         itemObj.originalMax = originalMax;
         itemObj.maxQty = Math.min(stockLimit, originalMax);
+
+        if (isComingSoon) {
+            comingSoonItems.push({ ...itemObj, category: 'Coming Soon', originalCategory: cat });
+            return;
+        }
 
         // 1. Add to original category
         if (!g[cat]) g[cat] = { category: cat, items: [] }
@@ -705,11 +720,15 @@ function group(rows) {
         }
     })
 
-    // If we have clearance items, prepend them to the groups
-    if (clearanceItems.length > 0) {
-        const finalGroups = {
-            "Clearance Sale": { category: "Clearance Sale", items: clearanceItems }
-        };
+    // Prepend virtual categories (Clearance Sale, Coming Soon) if present
+    if (clearanceItems.length > 0 || comingSoonItems.length > 0) {
+        const finalGroups = {};
+        if (clearanceItems.length > 0) {
+            finalGroups["Clearance Sale"] = { category: "Clearance Sale", items: clearanceItems };
+        }
+        if (comingSoonItems.length > 0) {
+            finalGroups["Coming Soon"] = { category: "Coming Soon", items: comingSoonItems };
+        }
         // Add the rest of the categories
         Object.keys(g).forEach(key => {
             finalGroups[key] = g[key];
@@ -885,11 +904,12 @@ function renderProducts(groups, isSearch = false) {
     Object.keys(groups).forEach((cat, index) => {
         const catKey = safeKey(cat);
         const isClearance = cat === "Clearance Sale";
+        const isComingSoonCat = cat === "Coming Soon";
         const items = groups[cat].items;
 
-        // Sub-group items if we are in Clearance Sale
+        // Sub-group items if we are in Clearance Sale or Coming Soon
         const subGroups = {};
-        if (isClearance) {
+        if (isClearance || isComingSoonCat) {
             items.forEach(i => {
                 const subCat = i.originalCategory || 'General';
                 if (!subGroups[subCat]) subGroups[subCat] = [];
@@ -963,8 +983,8 @@ function renderProducts(groups, isSearch = false) {
 </div>`;
             });
 
-            if (isClearance) {
-                const subCatKey = safeKey("sub_" + subCatName);
+            if (isClearance || isComingSoonCat) {
+                const subCatKey = safeKey((isComingSoonCat ? "cs_sub_" : "sub_") + subCatName);
                 catContentHtml += `
                     <div class="category-section clearance-sub-tile" id="sub-section-${subCatKey}" onclick="toggleClearanceSub(event, '${subCatKey}')">
                         <h2 class="category-header sub-header">${subCatName}</h2>
@@ -981,9 +1001,11 @@ function renderProducts(groups, isSearch = false) {
 
         // Build the main category wrapper
         if (cat && cat !== "undefined") {
+            const sectionClass = isClearance ? 'clearance-sale' : (isComingSoonCat ? 'coming-soon-tile' : '');
+            const headerText = isClearance ? '🔥 ' + cat : (isComingSoonCat ? '🚀 ' + cat : cat);
             mainHtml += `
-<div class="category-section ${isClearance ? 'clearance-sale' : ''}" id="section-${catKey}" onclick="handleSectionClick(event, '${catKey}')">
-    <h2 class="category-header">${isClearance ? '🔥 ' + cat : cat}</h2>
+<div class="category-section ${sectionClass}" id="section-${catKey}" onclick="handleSectionClick(event, '${catKey}')">
+    <h2 class="category-header">${headerText}</h2>
     <div class="category-products" id="cat-${catKey}" style="max-height: 0;">
         ${catContentHtml}
     </div>
@@ -1713,6 +1735,27 @@ function createParticle(x, y) {
 // ===== END CHECKOUT FUNCTIONS =====
 
 // ADD TO CART FUNCTION - UPDATED FOR BRAND
+/**
+ * Ensures Coming Soon items and regular in-stock items are never mixed in the same cart.
+ * Prompts the user to clear the existing cart if they try to add an item of the opposite type.
+ */
+function confirmCartSeparation(addingComingSoon) {
+    const existingItems = Object.values(cart);
+    if (existingItems.length === 0) return true;
+
+    const hasComingSoonInCart = existingItems.some(i => !!i.isComingSoon);
+    if (hasComingSoonInCart === !!addingComingSoon) return true;
+
+    const msg = addingComingSoon
+        ? "آپ کے کارٹ میں عام آئٹمز موجود ہیں۔ کمنگ سون (Coming Soon) آئٹم شامل کرنے سے آپ کا موجودہ کارٹ خالی ہو جائے گا۔ کیا آپ جاری رکھنا چاہتے ہیں؟"
+        : "آپ کے کارٹ میں کمنگ سون (Coming Soon) آئٹم موجود ہے۔ عام آئٹم شامل کرنے سے آپ کا موجودہ کارٹ خالی ہو جائے گا۔ کیا آپ جاری رکھنا چاہتے ہیں؟";
+
+    if (!confirm(msg)) return false;
+
+    cart = {};
+    return true;
+}
+
 async function addToCart(key) {
 
     const qtyInput = document.getElementById(`qty_${key}`)
@@ -1798,7 +1841,7 @@ async function addToCart(key) {
     // === PRICE VALIDATION - LIVE CHECK WITH FIX FOR PROBLEMATIC PRODUCTS ===
     try {
         // Fetch A1:AD to also check the Version cell (X2), ERP columns and Packing Type during cart-add
-        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AD?key=${API_KEY}&_=${Date.now()}`;
+        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AF?key=${API_KEY}&_=${Date.now()}`;
         const response = await fetch(url);
         const data = await response.json();
 
@@ -1895,12 +1938,12 @@ async function addToCart(key) {
                 const freshStock = parseInt(freshProduct[COL.STOCK] || 0);
                 const freshMinStock = parseInt(freshProduct[COL.MIN_STOCK] || 10);
                 const freshMaxLimit = parseInt(freshProduct[COL.MAX] || 9999);
-                const liveMaxQty = Math.min(Math.max(0, freshStock - freshMinStock), freshMaxLimit);
+                const liveMaxQty = p.isComingSoon ? freshMaxLimit : Math.min(Math.max(0, freshStock - freshMinStock), freshMaxLimit);
 
                 console.log('Validation results for:', productName, 'Live Max Qty:', liveMaxQty);
 
-                // --- STOCK VALIDATION FIRST ---
-                if (liveMaxQty === 0) {
+                // --- STOCK VALIDATION FIRST (Bypassed for Coming Soon items) ---
+                if (!p.isComingSoon && liveMaxQty === 0) {
                     alert("⚠️ ATTENTION: PRODUCT IS NO LONGER AVAILABLE ⚠️");
                     // Update UI to Disable button
                     updateUI(key);
@@ -2040,6 +2083,8 @@ async function addToCart(key) {
         return
     }
 
+
+    if (!confirmCartSeparation(p.isComingSoon)) return;
 
     // Create unique cart key - Category-Independent to prevent duplicates
     // We identify the item solely by its physical properties (Name, Size, GSM, Brand, Color)
@@ -2541,7 +2586,7 @@ style.textContent = `
  * This tells Google about all categories loaded from the Sheet, even if they aren't in the static sitemap.
  */
 function generateDynamicSchema(groups) {
-    const categories = Object.keys(groups);
+    const categories = Object.keys(groups).filter(cat => cat !== "Coming Soon");
     if (categories.length === 0) return;
 
     // Create ItemList for categories
@@ -3250,7 +3295,7 @@ async function addFromSheetToCart() {
 
     // === LIVE PRICE CHECK (Before adding to cart) ===
     try {
-        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AD?key=${API_KEY}&_=${Date.now()}`;
+        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!A1:AF?key=${API_KEY}&_=${Date.now()}`;
         const response = await fetch(url);
         const data = await response.json();
 
@@ -3345,6 +3390,8 @@ async function addFromSheetToCart() {
         }
     }
     // --- END VALIDATION ---
+
+    if (!confirmCartSeparation(p.isComingSoon)) return;
 
     // Create unique cart key - Category-Independent to prevent duplicates
     // We identify the item solely by its physical properties (Name, Size, GSM, Brand, Color)
