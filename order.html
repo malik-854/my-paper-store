@@ -418,7 +418,7 @@
         <div class="invoice-box">
             <div class="header">
                 <h1>PAPER STORE</h1>
-                <div class="order-id" id="orderId">LOADING...</div>
+                <div class="order-id" id="orderId" style="display: none;">LOADING...</div>
             </div>
             
             <div id="invoiceContent">
@@ -544,11 +544,11 @@
                             <div class="info-label"><i class="fas fa-phone"></i> PHONE</div>
                             <div class="info-value">${order.customerPhone || 'N/A'}</div>
                         </div>
-                        <div class="info-item">
+                        <div class="info-item" style="display: none;">
                             <div class="info-label"><i class="fas fa-credit-card"></i> PAYMENT METHOD</div>
                             <div class="info-value">${order.paymentMethod || 'N/A'}</div>
                         </div>
-                        <div class="info-item">
+                        <div class="info-item" style="display: none;">
                             <div class="info-label"><i class="fas fa-truck"></i> SHIPPING METHOD</div>
                             <div class="info-value">${order.shippingMethod || 'N/A'}</div>
                         </div>
