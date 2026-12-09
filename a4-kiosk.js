@@ -991,7 +991,7 @@ window.placeOrder = async function () {
     const totalCalculated = subtotal + deliveryCharges;
 
     // 1. Generate Invoice Link
-    const invoiceLink = `https://www.hayyatstore.com/order.html?id=${orderId}`;
+    const invoiceLink = `https://www.hayyatstore.com/info.html?id=${orderId}`;
 
     const orderItems = Object.values(cart).map(i => {
         const discountRate = i.wholesaleEligible ? getWholesaleDiscount(i.qty) : 0;
