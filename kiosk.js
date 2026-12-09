@@ -96,7 +96,7 @@ window.placeOrder = async function () {
     }
 
     const totalCalculated = subtotalValue + deliveryCharges;
-    const invoiceLink = `https://www.hayyatstore.com/order.html?id=${orderId}`;
+    const invoiceLink = `https://www.hayyatstore.com/info.html?id=${orderId}`;
 
     const orderData = {
         orderId, invoiceLink, customerName: name, customerPhone: phone,
