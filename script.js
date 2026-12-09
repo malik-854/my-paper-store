@@ -16,7 +16,7 @@ OneSignalDeferred.push(async function (OneSignal) {
 
 
 // Configuration
-const APP_VERSION = "2026.11.01.01"; // coming soon
+const APP_VERSION = "2026.10.02.01"; // remove ads banner
 const SPREADSHEET_ID = "1-KuOU3Kj4Yo6afuGN5qENwAlGvGUORQSz8qfcNCqv18"
 const API_KEY = "AIzaSyA05kFZ9ejXco6wpLFfV8WUVaUBbjnhhVI"
 const SHEET_NAME = "Sheet1"
@@ -2293,7 +2293,7 @@ async function placeOrder() {
     }
 
     // Generate invoice link
-    const invoiceLink = `https://www.hayyatstore.com/order.html?id=${orderId}`;
+    const invoiceLink = `https://www.hayyatstore.com/info.html?id=${orderId}`;
 
     // Number formatting function
     function formatNumber(num) {
@@ -2460,13 +2460,8 @@ async function placeOrder() {
         // --- ONE-CLICK BULLETPROOF LOGIC ---
 
         // 1. Prepare WhatsApp Message
-        let whatsappMessage = `📦 *NEW ORDER - HAYYAT PAPER STORE*\n\n`;
-        whatsappMessage += `Order #${orderId}\n`;
-        whatsappMessage += `Customer: ${name}\n`;
-        whatsappMessage += `Phone: ${phone}\n\n`;
-        whatsappMessage += `📋 *VIEW ORDER DETAILS & TRACKING:*\n`;
-        whatsappMessage += `${invoiceLink}\n\n`;
-        whatsappMessage += `⚠️ *DO NOT EDIT THIS LINK*`;
+        let whatsappMessage = `For more information:\n`;
+        whatsappMessage += `${invoiceLink}`;
 
         let whatsappNumber = ((shipping === "open" || shipping === "bundle") &&
             document.querySelector('input[name="payment"]:checked').value === "bank")
