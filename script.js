@@ -16,7 +16,7 @@ OneSignalDeferred.push(async function (OneSignal) {
 
 
 // Configuration
-const APP_VERSION = "2026.12.09.01"; // remove ads banner
+const APP_VERSION = "2026.10.02.01"; // remove ads banner
 const SPREADSHEET_ID = "1-KuOU3Kj4Yo6afuGN5qENwAlGvGUORQSz8qfcNCqv18"
 const API_KEY = "AIzaSyA05kFZ9ejXco6wpLFfV8WUVaUBbjnhhVI"
 const SHEET_NAME = "Sheet1"
@@ -510,10 +510,42 @@ async function fetchProducts(options = {}) {
         if (checkAppVersion(liveVersion)) return; // Stop execution, page will reload
 
         const rows = data.values.slice(1); // Skip header row
+        const excludedComparisonCats = ["Copy Paper", "Stickers", "Carbonless", "Colour Card"];
+
+        // Index available (in-stock) product names per Category|Size|GSM for Option B out-of-stock fallback
+        const availableAltNames = {};
+        rows.forEach(r => {
+            const avail = (r[COL.AVAILABILITY] || '').trim().toUpperCase();
+            if (avail !== "YES") return;
+            const cat = (r[COL.CATEGORY] || 'Uncategorized').trim();
+            if (excludedComparisonCats.includes(cat)) return;
+            if ((r[COL.HAS_COLORS] || '').trim().toUpperCase() === 'YES') return;
+            const stockLimit = Math.max(0, parseInt(r[COL.STOCK] || 0) - parseInt(r[COL.MIN_STOCK] || 0));
+            if (stockLimit <= 0) return;
+
+            const altKey = `${cat.toLowerCase()}|${r[COL.LENGTH] || 0}x${r[COL.WIDTH] || 0}|${r[COL.GSM] || 'N/A'}`;
+            if (!availableAltNames[altKey]) availableAltNames[altKey] = new Set();
+            availableAltNames[altKey].add((r[COL.NAME] || '').trim().toLowerCase());
+        });
+
         const groupedProducts = group(rows.filter(r => {
             const avail = (r[COL.AVAILABILITY] || '').trim().toUpperCase();
             const comingSoon = (r[COL.COMING_SOON] || '').trim().toUpperCase();
-            return avail === "YES" || (avail === "NO" && comingSoon === "YES");
+            if (avail === "YES" || (avail === "NO" && comingSoon === "YES")) return true;
+
+            if (avail === "NO") {
+                const cat = (r[COL.CATEGORY] || 'Uncategorized').trim();
+                if (excludedComparisonCats.includes(cat)) return false;
+                if ((r[COL.HAS_COLORS] || '').trim().toUpperCase() === 'YES') return false;
+
+                const altKey = `${cat.toLowerCase()}|${r[COL.LENGTH] || 0}x${r[COL.WIDTH] || 0}|${r[COL.GSM] || 'N/A'}`;
+                const namesSet = availableAltNames[altKey];
+                if (!namesSet || namesSet.size === 0) return false;
+
+                const rowName = (r[COL.NAME] || '').trim().toLowerCase();
+                return Array.from(namesSet).some(n => n !== rowName);
+            }
+            return false;
         }));
 
         if (Object.keys(groupedProducts).length === 0) {
@@ -701,9 +733,11 @@ function group(rows) {
         // Calculate dynamic Max Qty based on stock vs reserved limit (bypass for Coming Soon)
         const originalMax = parseInt(r[COL.MAX] || 9999);
         const stockLimit = isComingSoon ? originalMax : Math.max(0, itemObj.stock - itemObj.minStock);
+        const isOutOfStock = !isComingSoon && (avail !== 'YES' || stockLimit <= 0);
         itemObj.stockLimit = stockLimit;
         itemObj.originalMax = originalMax;
-        itemObj.maxQty = Math.min(stockLimit, originalMax);
+        itemObj.isOutOfStock = isOutOfStock;
+        itemObj.maxQty = isOutOfStock ? 0 : Math.min(stockLimit, originalMax);
 
         if (isComingSoon) {
             comingSoonItems.push({ ...itemObj, category: 'Coming Soon', originalCategory: cat });
@@ -769,7 +803,331 @@ function buildLunrIndex(groups) {
         });
     });
     window.lunrStore = indexStore;
+
+    // Build flat universal search catalog (used by live dropdown & multi-word search)
+    const catalog = [];
+    const seen = new Set();
+    Object.keys(groups).forEach(cat => {
+        groups[cat].items.forEach(item => {
+            const dedupeKey = `${cat}|${item.name}|${item.size}|${item.gsm}|${item.displaySize || ''}`;
+            if (seen.has(dedupeKey)) return;
+            seen.add(dedupeKey);
+
+            const baseText = [
+                item.name,
+                cat,
+                item.originalCategory || '',
+                item.size,
+                item.gsm,
+                item.displaySize || '',
+                item.sheets || '',
+                (item.colorOptions || []).join(' ')
+            ].join(' ');
+
+            // Add common local/Urdu-Bazar synonyms
+            const lowerBase = baseText.toLowerCase();
+            const synonyms = [];
+            if (lowerBase.includes('carbonless')) synonyms.push('ncr');
+            if (lowerBase.includes('copy paper')) synonyms.push('photocopy a4 f4 legal');
+            if (lowerBase.includes('box board') || lowerBase.includes('bleach')) synonyms.push('gatta card');
+            if (lowerBase.includes('sticker')) synonyms.push('label');
+
+            // Compact number & reversed-size variants (e.g., 20x30 + 300 -> 2030, 2030300, 30x20, 3020)
+            const sizeParts = String(item.size || '').toLowerCase().split('x');
+            const compactTokens = [];
+            if (sizeParts.length === 2) {
+                const [d1, d2] = sizeParts;
+                const g = String(item.gsm || '').replace(/[^\d.]/g, '');
+                compactTokens.push(`${d1}${d2}`, `${d2}x${d1}`, `${d2}${d1}`);
+                if (g) {
+                    compactTokens.push(`${d1}${d2}${g}`, `${g}${d1}${d2}`, `${d2}${d1}${g}`);
+                }
+            }
+
+            const normalized = normalizeSearchStr(`${baseText} ${synonyms.join(' ')} ${compactTokens.join(' ')}`);
+            const words = normalized.split(/\s+/).filter(Boolean);
+            catalog.push({
+                item,
+                cat,
+                productKey: safeKey(cat + "_" + item.name),
+                searchText: normalized,
+                joinedText: normalized.replace(/\s+/g, ''),
+                words: words,
+                phoneticWords: words.map(phoneticNormalize),
+                nameNorm: normalizeSearchStr(item.name),
+                brandNorm: normalizeSearchStr(item.displaySize || '')
+            });
+        });
+    });
+    window.universalSearchCatalog = catalog;
 }
+
+let searchDebounceTimer = null;
+
+function phoneticNormalize(word) {
+    let w = (word || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!w || /^\d+$/.test(w)) return w;
+    w = w
+        .replace(/ph/g, 'f')
+        .replace(/ck/g, 'k')
+        .replace(/qu/g, 'k')
+        .replace(/c(?=[eiy])/g, 's')
+        .replace(/c/g, 'k')
+        .replace(/ng/g, 'n')
+        .replace(/m/g, 'n')
+        .replace(/ee|ea|ie/g, 'i')
+        .replace(/oo|ou/g, 'u')
+        .replace(/ow/g, 'o')
+        .replace(/(.)\1+/g, '$1');
+    if (w.length > 3) w = w.replace(/[eh]+$/g, '');
+    return w;
+}
+
+function normalizeSearchStr(str) {
+    return (str || '')
+        .toLowerCase()
+        .replace(/(\d+)\s*[xX*×\/\-]\s*(\d+)/g, '$1x$2')
+        .replace(/(\d+)\s+([1-9]\d)\b/g, '$1x$2')
+        .replace(/(\d+)\s*gsm\b/g, '$1')
+        .replace(/[^\w\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function getEditDistance(a, b, maxAllowed) {
+    if (a === b) return 0;
+    const lenA = a.length, lenB = b.length;
+    if (Math.abs(lenA - lenB) > maxAllowed) return maxAllowed + 1;
+
+    const prev = new Array(lenB + 1);
+    const curr = new Array(lenB + 1);
+    for (let j = 0; j <= lenB; j++) prev[j] = j;
+
+    for (let i = 1; i <= lenA; i++) {
+        curr[0] = i;
+        let rowMin = curr[0];
+        for (let j = 1; j <= lenB; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            if (curr[j] < rowMin) rowMin = curr[j];
+        }
+        if (rowMin > maxAllowed) return maxAllowed + 1;
+        for (let j = 0; j <= lenB; j++) prev[j] = curr[j];
+    }
+    return prev[lenB];
+}
+
+function findUniversalMatches(query) {
+    const normQuery = normalizeSearchStr(query);
+    if (!normQuery) return [];
+    const tokens = normQuery.split(' ').filter(t => t && t !== 'gsm' && t !== 'inch' && t !== 'inches');
+    if (tokens.length === 0) return [];
+
+    const catalog = window.universalSearchCatalog || [];
+    const matches = [];
+
+    for (let idx = 0; idx < catalog.length; idx++) {
+        const entry = catalog[idx];
+        let totalScore = 0;
+        let allMatched = true;
+
+        for (let t = 0; t < tokens.length; t++) {
+            const tok = tokens[t];
+            const phonTok = phoneticNormalize(tok);
+            let tokenScore = 0;
+
+            if (entry.nameNorm.startsWith(tok) || entry.brandNorm.startsWith(tok)) {
+                tokenScore = 10;
+            } else if (entry.searchText.includes(tok) || entry.joinedText.includes(tok)) {
+                tokenScore = 6;
+            } else if (phonTok.length >= 3 && entry.phoneticWords.some(pw => pw === phonTok || pw.startsWith(phonTok))) {
+                tokenScore = 5;
+            } else if (tok.length >= 4) {
+                const maxEdits = tok.length >= 5 ? 2 : 1;
+                if (entry.words.some(w => getEditDistance(tok, w, maxEdits) <= maxEdits)) {
+                    tokenScore = 3;
+                }
+            }
+
+            if (tokenScore === 0) {
+                allMatched = false;
+                break;
+            }
+            totalScore += tokenScore;
+        }
+
+        if (allMatched) {
+            if (!entry.item.isOutOfStock && entry.item.maxQty > 0) totalScore += 2;
+            matches.push({ entry, score: totalScore });
+        }
+    }
+
+    matches.sort((a, b) => b.score - a.score || (parseFloat(a.entry.item.price) - parseFloat(b.entry.item.price)));
+    return matches.map(m => m.entry);
+}
+
+function escapeSearchHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function handleSearchInput(query) {
+    const clearBtn = document.getElementById('search-clear-btn');
+    if (clearBtn) clearBtn.style.display = query.trim() ? 'flex' : 'none';
+
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+        const trimmed = query.trim();
+        if (!trimmed) {
+            closeSearchDropdown();
+            renderProducts(globalProducts);
+            return;
+        }
+        const matches = findUniversalMatches(trimmed);
+        renderSearchDropdown(matches, trimmed);
+    }, 100);
+}
+
+function handleSearchKeydown(event) {
+    if (event.key === 'Enter') {
+        event.preventDefault();
+        closeSearchDropdown();
+        searchProducts(event.target.value);
+        event.target.blur();
+    } else if (event.key === 'Escape') {
+        closeSearchDropdown();
+    }
+}
+
+function clearSearch() {
+    const input = document.getElementById('search-input');
+    const clearBtn = document.getElementById('search-clear-btn');
+    if (input) {
+        input.value = '';
+        input.focus();
+    }
+    if (clearBtn) clearBtn.style.display = 'none';
+    closeSearchDropdown();
+    renderProducts(globalProducts);
+}
+
+function closeSearchDropdown() {
+    const dropdown = document.getElementById('search-dropdown');
+    if (dropdown) dropdown.style.display = 'none';
+}
+
+function renderSearchDropdown(matches, query) {
+    const dropdown = document.getElementById('search-dropdown');
+    if (!dropdown) return;
+
+    if (matches.length === 0) {
+        dropdown.innerHTML = `
+            <div class="search-dropdown-empty">
+                No items found for "<strong>${escapeSearchHtml(query)}</strong>"
+            </div>
+        `;
+        dropdown.style.display = 'block';
+        return;
+    }
+
+    // Diversify dropdown results across brands/products (round-robin) instead of showing 12 of the same brand
+    const byBrand = new Map();
+    matches.forEach(m => {
+        const brandKey = `${m.item.name}|${m.item.displaySize || ''}`;
+        if (!byBrand.has(brandKey)) byBrand.set(brandKey, []);
+        byBrand.get(brandKey).push(m);
+    });
+
+    const topMatches = [];
+    const queues = Array.from(byBrand.values());
+    let round = 0;
+    while (topMatches.length < 12) {
+        let addedInRound = false;
+        for (let q = 0; q < queues.length && topMatches.length < 12; q++) {
+            if (round < queues[q].length) {
+                topMatches.push(queues[q][round]);
+                addedInRound = true;
+            }
+        }
+        if (!addedInRound) break;
+        round++;
+    }
+    let html = topMatches.map(m => {
+        const it = m.item;
+        const brandPart = it.displaySize ? `${escapeSearchHtml(it.displaySize)} • ` : '';
+        const specText = it.showGSM === false ? `${escapeSearchHtml(it.size)} • ${escapeSearchHtml(it.sheets)} Sheets` : `${escapeSearchHtml(it.size)} • ${escapeSearchHtml(it.gsm)} GSM`;
+        const oosTag = it.isOutOfStock ? `<span class="search-item-oos">Out of Stock</span>` : '';
+        const priceHtml = it.isOutOfStock
+            ? `<span class="search-item-rate">View Alternatives →</span>`
+            : `<span class="search-item-rate">Rs ${it.rate}/KG</span><span class="search-item-price">Rs ${it.price}</span>`;
+
+        const safeKeyArg = escapeSearchHtml(m.productKey);
+        const safeSizeArg = escapeSearchHtml(it.size);
+        const safeGsmArg = escapeSearchHtml(it.gsm);
+        const safeBrandArg = escapeSearchHtml(it.displaySize || '');
+
+        return `
+            <div class="search-dropdown-item" onclick="selectSearchResult('${safeKeyArg}', '${safeSizeArg}', '${safeGsmArg}', '${safeBrandArg}')">
+                <div class="search-item-left">
+                    <div class="search-item-name">${escapeSearchHtml(it.name)} ${oosTag}</div>
+                    <div class="search-item-meta">${brandPart}${escapeSearchHtml(m.cat)} • ${specText}</div>
+                </div>
+                <div class="search-item-right">
+                    ${priceHtml}
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    if (matches.length > 12) {
+        html += `
+            <div class="search-dropdown-footer" onclick="closeSearchDropdown(); searchProducts(document.getElementById('search-input').value);">
+                Show all ${matches.length} matching results on page →
+            </div>
+        `;
+    }
+
+    dropdown.innerHTML = html;
+    dropdown.style.display = 'block';
+}
+
+function selectSearchResult(productKey, size, gsm, brand) {
+    closeSearchDropdown();
+    const input = document.getElementById('search-input');
+    if (input) input.blur();
+
+    if (!window[`g_${productKey}`]) {
+        renderProducts(globalProducts);
+    }
+
+    setTimeout(() => {
+        if (typeof openVariationSheet === 'function' && window[`g_${productKey}`]) {
+            openVariationSheet(productKey);
+            setTimeout(() => {
+                if (typeof selectSheetSize === 'function') selectSheetSize(size);
+                setTimeout(() => {
+                    const map = window[`map_${productKey}`] || {};
+                    let finalKey = brand ? `${size}_${gsm}_${brand}` : `${size}_${gsm}`;
+                    if (!map[finalKey]) finalKey = `${size}_${gsm}`;
+                    if (map[finalKey] && typeof selectSheetWeight === 'function') {
+                        selectSheetWeight(finalKey);
+                    }
+                }, 80);
+            }, 80);
+        }
+    }, 30);
+}
+
+document.addEventListener('click', (e) => {
+    const searchContainer = document.querySelector('.search-container');
+    if (searchContainer && !searchContainer.contains(e.target)) {
+        closeSearchDropdown();
+    }
+});
 
 function searchProducts(query) {
     const list = document.getElementById("product-list");
@@ -780,61 +1138,26 @@ function searchProducts(query) {
         return;
     }
 
-    if (!lunrIndex) {
-        // Simple search fallback
-        const filteredGroups = {};
-        Object.keys(globalProducts).forEach(cat => {
-            const filteredItems = globalProducts[cat].items.filter(item =>
-                item.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                item.size.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                item.gsm.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                item.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                (item.displaySize || '').toLowerCase().includes(searchTerm.toLowerCase())
-            );
+    const matches = findUniversalMatches(searchTerm);
+    const filteredGroups = {};
 
-            if (filteredItems.length > 0) {
-                filteredGroups[cat] = {
-                    category: cat,
-                    items: filteredItems
-                };
-            }
-        });
-
-        renderProducts(Object.keys(filteredGroups).length > 0 ? filteredGroups : {});
+    if (matches.length === 0) {
+        list.innerHTML = `
+            <div class="no-results" style="grid-column: 1/-1;">
+                <h3>No products found for "${escapeSearchHtml(searchTerm)}"</h3>
+                <p>Try different search terms</p>
+            </div>
+        `;
         return;
     }
 
-    try {
-        const results = lunrIndex.search(`${searchTerm}* ${searchTerm}~1`);
-        const filteredGroups = {};
+    matches.forEach(m => {
+        const cat = m.cat;
+        if (!filteredGroups[cat]) filteredGroups[cat] = { category: cat, items: [] };
+        filteredGroups[cat].items.push(m.item);
+    });
 
-        if (results.length === 0) {
-            list.innerHTML = `
-                <div class="no-results" style="grid-column: 1/-1;">
-                    <h3>No products found for "${searchTerm}"</h3>
-                    <p>Try different search terms</p>
-                </div>
-            `;
-            return;
-        }
-
-        results.forEach(result => {
-            const item = window.lunrStore[result.ref];
-            if (item) {
-                const cat = item.category;
-                if (!filteredGroups[cat]) filteredGroups[cat] = { category: cat, items: [] };
-                if (!filteredGroups[cat].items.some(i => i.id === item.id)) {
-                    filteredGroups[cat].items.push(item);
-                }
-            }
-        });
-
-        renderProducts(filteredGroups, true);
-    } catch (error) {
-        console.error('Search error:', error);
-        // Show all products on search error
-        renderProducts(globalProducts);
-    }
+    renderProducts(filteredGroups, true);
 }
 
 // After rendering products
@@ -968,9 +1291,10 @@ function renderProducts(groups, isSearch = false) {
 
                 const minPrice = Math.min(...g.variations.map(v => parseFloat(v.rate) || 9999));
                 const firstImg = g.variations[0].image;
+                const allOos = g.variations.every(v => v.isOutOfStock);
 
                 subCatItemsHtml += `
-<div class="product-card compact-card" onclick="openVariationSheet('${k}')" style="cursor: pointer;">
+<div class="product-card compact-card ${allOos ? 'out-of-stock-card' : ''}" onclick="openVariationSheet('${k}')" style="cursor: pointer;">
     <img src="${firstImg}" alt="${g.name}" loading="lazy">
     <div class="product-info">
         <h3>${g.name}</h3>
@@ -1271,6 +1595,47 @@ function jumpToAlt(targetKey, size, gsm) {
     }, 600); // 600ms to ensure GSM grid is fully rendered
 }
 
+function buildAlternativesHtml(cat, currentItem, currentSize, currentGsm, qty, jumpFnName, showAllAvailable) {
+    if (!globalProducts[cat]) return '';
+    const currentPrice = parseFloat(currentItem.price);
+    const currentOrigCat = currentItem.originalCategory || currentItem.category;
+
+    const alternatives = globalProducts[cat].items
+        .filter(item => {
+            const itemOrigCat = item.originalCategory || item.category;
+            if (item.isOutOfStock || item.maxQty <= 0 || item.isComingSoon) return false;
+            if (item.size !== currentSize || item.gsm !== currentGsm) return false;
+            if (item.name === currentItem.name || currentOrigCat !== itemOrigCat) return false;
+            return showAllAvailable ? true : (parseFloat(item.price) < currentPrice);
+        })
+        .sort((a, b) => parseFloat(a.price) - parseFloat(b.price));
+
+    if (alternatives.length === 0) return '';
+
+    return alternatives.map(alt => {
+        const savingsPerUnit = currentPrice - parseFloat(alt.price);
+        const totalSavings = savingsPerUnit * qty;
+        const targetKey = safeKey(cat + "_" + alt.name);
+        const badgeHtml = savingsPerUnit > 0
+            ? `<span class="alt-savings">Save Rs ${totalSavings.toFixed(0)}</span>`
+            : `<span class="alt-available">Available / دستیاب</span>`;
+
+        return `
+            <a href="javascript:void(0)" class="alt-item" onclick="${jumpFnName}('${targetKey}', '${currentSize}', '${currentGsm}')">
+                <span class="alt-name">${alt.displaySize || alt.name}</span>
+                <div class="alt-info-wrapper">
+                    <div class="alt-price-stack">
+                        <span class="alt-packet-price">Rs ${alt.price}</span>
+                        <span class="alt-kg-rate">${alt.rate}/KG</span>
+                    </div>
+                    ${badgeHtml}
+                    <span class="alt-select-btn">Select →</span>
+                </div>
+            </a>
+        `;
+    }).join('');
+}
+
 function updateUI(key, isUserInteraction = false) {
     // Get selected values
     const selectedSize = window[`size_${key}`]
@@ -1330,9 +1695,21 @@ function updateUI(key, isUserInteraction = false) {
     if (!p) p = window[`map_${key}`][`${selectedSize}_${selectedGsm}`];
 
     if (p) {
+        const isOos = !!p.isOutOfStock || p.maxQty === 0;
+
         // Update display
-        priceEl.innerText = `Rs ${p.price} (Rs ${p.rate}/KG)`
+        priceEl.innerText = isOos ? `Out of Stock (Rs ${p.price})` : `Rs ${p.price} (Rs ${p.rate}/KG)`
         infoEl.innerText = p.showGSM === false ? `${p.sheets} Sheets | Rs ${p.rate}/KG` : `${p.gsm} GSM | Rs ${p.rate}/KG`
+
+        if (cartBtn) {
+            if (isOos) {
+                cartBtn.disabled = true;
+                cartBtn.innerText = 'Out of Stock / دستیاب نہیں';
+            } else {
+                cartBtn.disabled = false;
+                cartBtn.innerText = 'Add to Cart';
+            }
+        }
 
         const img = document.getElementById(`img_${key}`)
         if (img && p.image) img.src = p.image
@@ -1341,7 +1718,7 @@ function updateUI(key, isUserInteraction = false) {
         // We no longer set qtyInput.max or cap the value here,
         // so the user can type freely. Validation happens on Add to Cart.
 
-        // --- DYNAMIC SAVINGS LOGIC (With Exclusions) ---
+        // --- DYNAMIC SAVINGS / OUT-OF-STOCK ALTERNATIVES LOGIC ---
         const cat = window[`category_${key}`]
         // Exclude specific categories: Copy Paper, Stickers, Carbonless, and Colour Card
         const excludedCats = ["Copy Paper", "Stickers", "Carbonless", "Colour Card"];
@@ -1350,46 +1727,18 @@ function updateUI(key, isUserInteraction = false) {
         const variations = Object.values(window[`map_${key}`] || {});
         const hasColors = variations.some(v => v.color && v.color.trim() !== "");
 
-        if (isUserInteraction && compBox && altList && !excludedCats.includes(cat) && !hasColors) {
-            const currentPrice = parseFloat(p.price);
+        if ((isUserInteraction || isOos) && compBox && altList && !excludedCats.includes(cat) && !hasColors) {
+            const qty = parseFloat(document.getElementById(`qty_${key}`)?.value || 1);
+            const html = buildAlternativesHtml(cat, p, selectedSize, selectedGsm, qty, 'jumpToAlt', isOos);
 
-            if (globalProducts[cat]) {
-                const cheaperAlternatives = globalProducts[cat].items.filter(item => {
-                    const currentOrigCat = p.originalCategory || p.category;
-                    const itemOrigCat = item.originalCategory || item.category;
-                    return item.size === selectedSize &&
-                        item.gsm === selectedGsm &&
-                        item.name !== p.name &&
-                        parseFloat(item.price) < currentPrice &&
-                        currentOrigCat === itemOrigCat;
-                });
-
-                if (cheaperAlternatives.length > 0) {
-                    compBox.querySelector('.comparison-title').innerText = '🔥 کم قیمت والے آپشنز:';
-                    compBox.style.display = 'block';
-                    const qty = parseFloat(document.getElementById(`qty_${key}`)?.value || 1);
-                    altList.innerHTML = cheaperAlternatives.map(alt => {
-                        const savingsPerUnit = currentPrice - parseFloat(alt.price);
-                        const totalSavings = savingsPerUnit * qty;
-                        // Use category-aware key for jumping to alternatives
-                        const targetKey = safeKey(cat + "_" + alt.name);
-                        return `
-                            <a href="javascript:void(0)" class="alt-item" onclick="jumpToAlt('${targetKey}', '${selectedSize}', '${selectedGsm}')">
-                                <span class="alt-name">${alt.displaySize || alt.name}</span>
-                                <div class="alt-info-wrapper">
-                                    <div class="alt-price-stack">
-                                        <span class="alt-packet-price">Rs ${alt.price}</span>
-                                        <span class="alt-kg-rate">${alt.rate}/KG</span>
-                                    </div>
-                                    <span class="alt-savings">Save Rs ${totalSavings.toFixed(0)}</span>
-                                    <span class="alt-arrow">→</span>
-                                </div>
-                            </a>
-                        `;
-                    }).join('');
-                } else {
-                    compBox.style.display = 'none';
-                }
+            if (html) {
+                compBox.querySelector('.comparison-title').innerText = isOos
+                    ? '🔄 دستیاب متبادل آپشنز (Available Alternatives):'
+                    : '🔥 کم قیمت والے آپشنز:';
+                compBox.style.display = 'block';
+                altList.innerHTML = html;
+            } else {
+                compBox.style.display = 'none';
             }
         } else if (compBox) {
             compBox.style.display = 'none';
@@ -1833,7 +2182,7 @@ async function addToCart(key) {
         }
     }
 
-    if (!p) {
+    if (!p || p.isOutOfStock || p.maxQty === 0) {
         alert("⚠️ ATTENTION: PRODUCT IS OUT OF STOCK ⚠️")
         return
     }
@@ -3102,7 +3451,9 @@ function selectSheetSize(size) {
 
         // Add badges if present
         let badges = '';
-        if (v.discountTag && v.newTag) {
+        if (v.isOutOfStock) {
+            badges += `<span class="badge-on-btn badge-oos oos-on-click" style="right: -5px;">Out of Stock</span>`;
+        } else if (v.discountTag && v.newTag) {
             badges += `<span class="badge-on-btn badge-discounted" style="right: 25px;">${v.discountTag.substring(0, 4)}</span>`;
             badges += `<span class="badge-on-btn badge-new" style="right: -5px;">${v.newTag.substring(0, 3)}</span>`;
         } else if (v.discountTag) {
@@ -3112,7 +3463,7 @@ function selectSheetSize(size) {
         }
 
         return `
-            <div class="weight-item" onclick="selectSheetWeight('${lookupKey}')" id="weight-${lookupKey}" style="${style}">
+            <div class="weight-item ${v.isOutOfStock ? 'weight-item-oos' : ''}" onclick="selectSheetWeight('${lookupKey}')" id="weight-${lookupKey}" style="${style}">
                 ${badges}
                 <div class="weight-label">
                     <span>${label}</span>
@@ -3168,19 +3519,28 @@ function updateSheetUI() {
     const qty = parseFloat(qtyInput.value) || 1;
 
     if (selectedSheetVariant) {
-        addBtn.disabled = false;
+        const isOos = !!selectedSheetVariant.isOutOfStock || selectedSheetVariant.maxQty === 0;
         const rateDisplay = document.getElementById('sheet-rate');
         const currentPrice = selectedSheetVariant.price;
+        const btnLabel = addBtn.querySelector('span');
 
-        if (rateDisplay) {
-            rateDisplay.innerText = `Rs ${selectedSheetVariant.rate}/KG`;
-            rateDisplay.style.display = 'block';
+        if (isOos) {
+            addBtn.disabled = true;
+            if (btnLabel) btnLabel.innerText = 'Out of Stock / دستیاب نہیں';
+            if (rateDisplay) rateDisplay.style.display = 'none';
+            priceDisplay.style.display = 'none';
+        } else {
+            addBtn.disabled = false;
+            if (btnLabel) btnLabel.innerText = 'Add to Cart';
+            if (rateDisplay) {
+                rateDisplay.innerText = `Rs ${selectedSheetVariant.rate}/KG`;
+                rateDisplay.style.display = 'block';
+            }
+            priceDisplay.innerText = `Rs ${Math.round(currentPrice * qty)}`;
+            priceDisplay.style.display = 'block';
         }
 
-        priceDisplay.innerText = `Rs ${Math.round(currentPrice * qty)}`;
-        priceDisplay.style.display = 'block';
-
-        // --- CHEAPER OPTIONS LOGIC ---
+        // --- CHEAPER / OUT-OF-STOCK OPTIONS LOGIC ---
         const cat = window[`category_${currentSheetKey}`];
         const excludedCats = ["Copy Paper", "Stickers", "Carbonless", "Colour Card"];
 
@@ -3189,36 +3549,17 @@ function updateSheetUI() {
         const hasColors = g.variations.some(v => v.color && v.color.trim() !== "");
 
         if (!excludedCats.includes(cat) && !hasColors && globalProducts[cat]) {
-            const cheaperAlternatives = globalProducts[cat].items.filter(item => {
-                const currentOrigCat = selectedSheetVariant.originalCategory || selectedSheetVariant.category;
-                const itemOrigCat = item.originalCategory || item.category;
-                return item.size === selectedSheetSize &&
-                    item.gsm === selectedSheetVariant.gsm &&
-                    item.name !== g.name &&
-                    parseFloat(item.price) < currentPrice &&
-                    currentOrigCat === itemOrigCat;
-            });
+            const html = buildAlternativesHtml(cat, selectedSheetVariant, selectedSheetSize, selectedSheetVariant.gsm, qty, 'jumpToAltFromSheet', isOos);
 
-            if (cheaperAlternatives.length > 0) {
+            if (html) {
+                const titleEl = compBox.querySelector('.comparison-title');
+                if (titleEl) {
+                    titleEl.innerText = isOos
+                        ? '🔄 دستیاب متبادل آپشنز (Available Alternatives):'
+                        : '🔥 کم قیمت والے آپشنز:';
+                }
                 compBox.style.display = 'block';
-                altList.innerHTML = cheaperAlternatives.map(alt => {
-                    const savingsPerUnit = currentPrice - parseFloat(alt.price);
-                    const totalSavings = savingsPerUnit * qty;
-                    const targetKey = safeKey(cat + "_" + alt.name);
-                    return `
-                        <a href="javascript:void(0)" class="alt-item" onclick="jumpToAltFromSheet('${targetKey}', '${selectedSheetSize}', '${selectedSheetVariant.gsm}')">
-                            <span class="alt-name">${alt.displaySize || alt.name}</span>
-                            <div class="alt-info-wrapper">
-                                <div class="alt-price-stack">
-                                    <span class="alt-packet-price">Rs ${alt.price}</span>
-                                    <span class="alt-kg-rate">${alt.rate}/KG</span>
-                                </div>
-                                <span class="alt-savings">Save Rs ${totalSavings.toFixed(0)}</span>
-                                <span class="alt-arrow">→</span>
-                            </div>
-                        </a>
-                    `;
-                }).join('');
+                altList.innerHTML = html;
             } else {
                 compBox.style.display = 'none';
             }
@@ -3227,6 +3568,8 @@ function updateSheetUI() {
         }
     } else {
         addBtn.disabled = true;
+        const btnLabel = addBtn.querySelector('span');
+        if (btnLabel) btnLabel.innerText = 'Add to Cart';
         const rateDisplay = document.getElementById('sheet-rate');
         if (rateDisplay) rateDisplay.style.display = 'none';
         priceDisplay.style.display = 'none';
@@ -3281,6 +3624,10 @@ async function addFromSheetToCart() {
     const productKey = currentSheetKey;
     const p = selectedSheetVariant;
 
+    if (p.isOutOfStock || p.maxQty === 0) {
+        alert("This item is currently out of stock. Please select an available alternative.");
+        return;
+    }
 
     // Stock check
     if (qty > p.maxQty) {
