@@ -38,8 +38,14 @@
             <p>Select your products below to place an in-store order.</p>
 
             <div class="search-container">
-                <input type="text" id="search-input" onkeyup="searchProducts(this.value)"
-                    placeholder="Search by name, size or GSM...">
+                <div class="search-input-wrapper">
+                    <input type="text" id="search-input" oninput="handleSearchInput(this.value)"
+                        onkeydown="handleSearchKeydown(event)" autocomplete="off"
+                        placeholder="Search by name, size or GSM...">
+                    <button type="button" id="search-clear-btn" class="search-clear-btn" onclick="clearSearch()"
+                        aria-label="Clear search" style="display: none;">✕</button>
+                </div>
+                <div id="search-dropdown" class="search-dropdown" style="display: none;"></div>
             </div>
         </div>
     </div>
